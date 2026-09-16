@@ -49,3 +49,5 @@ junit-report.xml
 
 ## Misc
 *.log
+
+.omo/
