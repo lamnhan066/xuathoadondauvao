@@ -102,6 +102,13 @@ function userFriendlyError(err) {
 
 function formatPortalFetchFailureMessage(source, response, prefix = "Tải dữ liệu thất bại") {
   if (isAuthError(response?.status)) {
+    const detail =
+      typeof response?.body === "string" && response.body.trim()
+        ? ` — ${response.body.trim().slice(0, 200)}`
+        : "";
+    if (response?.status === 403) {
+      return `${prefix} (${source}): máy chủ từ chối yêu cầu (HTTP 403)${detail}. Có thể phiên đã hết hạn hoặc thiếu quyền — hãy đăng nhập lại trên cổng rồi thử lại.`;
+    }
     return "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.";
   }
 
@@ -120,6 +127,80 @@ function formatPortalFetchFailureMessage(source, response, prefix = "Tải dữ 
   }
 
   return `${prefix} (${source}): không nhận được phản hồi từ portal`;
+}
+
+// =============================================================================
+// PORTAL AUTH CACHE — survive page reloads
+// =============================================================================
+// The portal keeps its JWT in an in-memory redux store (+ `jwt` cookie) that
+// is gone before the app rehydrates after a reload. The content script
+// forwards every live token it sees via PORTAL_AUTH; request builders fall
+// back to this cache when the live page has no credential yet. Only the
+// session bearer is stored locally — never passwords — and it is dropped on 401.
+
+const PORTAL_AUTH_STORAGE_KEY = "portalAuth";
+
+function decodeJwtExpiryMs(token) {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 3) return 0;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded));
+    const exp = Number(payload?.exp);
+    return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function isPortalAuthUsable(entry) {
+  const raw = String(entry?.authorization || "").replace(/^Bearer\s+/i, "").trim();
+  if (!raw) return false;
+  const expMs = decodeJwtExpiryMs(raw);
+  return expMs === 0 || expMs > Date.now() + 30 * 1000;
+}
+
+async function readPortalAuth() {
+  try {
+    const { [PORTAL_AUTH_STORAGE_KEY]: entry } = await chrome.storage.local.get(PORTAL_AUTH_STORAGE_KEY);
+    return isPortalAuthUsable(entry) ? entry : null;
+  } catch (e) {
+    console.warn("readPortalAuth error:", e);
+    return null;
+  }
+}
+
+async function writePortalAuth(payload = {}) {
+  const authorization = String(payload?.authorization || "").trim();
+  if (!authorization) return null;
+  const normalized = /^Bearer\s+/i.test(authorization) ? authorization : `Bearer ${authorization}`;
+
+  const existing = await readPortalAuth();
+  const nextExp = decodeJwtExpiryMs(normalized);
+  const prevExp = existing ? decodeJwtExpiryMs(existing.authorization) : 0;
+  // Never overwrite a longer-lived session with a shorter-lived one.
+  if (existing && prevExp > nextExp) return existing;
+
+  const entry = {
+    authorization: normalized,
+    actionQuery: payload?.actionQuery || existing?.actionQuery || "Tìm kiếm (hóa đơn mua vào)",
+    actionScoQuery:
+      payload?.actionScoQuery || existing?.actionScoQuery || "Tìm kiếm (hóa đơn máy tính tiền mua vào)",
+    endPoint: payload?.endPoint || existing?.endPoint || "/tra-cuu/tra-cuu-hoa-don",
+    updatedAt: new Date().toISOString()
+  };
+
+  await chrome.storage.local.set({ [PORTAL_AUTH_STORAGE_KEY]: entry });
+  return entry;
+}
+
+async function clearPortalAuth() {
+  try {
+    await chrome.storage.local.remove(PORTAL_AUTH_STORAGE_KEY);
+  } catch (e) {
+    console.warn("clearPortalAuth error:", e);
+  }
 }
 
 // =============================================================================
@@ -248,7 +329,7 @@ function buildPortalFetchInit(headers = {}) {
     method: "GET",
     credentials: "include",
     mode: "cors",
-    referrer: `${PORTAL_BASE_URL}/`,
+    referrer: PORTAL_SEARCH_URL,
     referrerPolicy: "strict-origin-when-cross-origin",
     headers: { ...headers }
   };
@@ -286,18 +367,30 @@ async function buildPortalRequestHeaders(source, path, actionOverride = null) {
   };
 
   const requestContext = await getPortalRequestContext();
-  if (requestContext?.authorization) {
-    baseHeaders.Authorization = requestContext.authorization;
+  const cachedAuth = requestContext?.authorization ? null : await readPortalAuth();
+  const authorization = requestContext?.authorization || cachedAuth?.authorization || "";
+  if (authorization) {
+    baseHeaders.Authorization = authorization;
   }
 
   const actionValue =
     actionOverride ||
     (source === "sco-query"
-      ? requestContext?.actionScoQuery || "Tìm kiếm (hóa đơn máy tính tiền mua vào)"
-      : requestContext?.actionQuery || "Tìm kiếm (hóa đơn mua vào)");
+      ? requestContext?.actionScoQuery ||
+        cachedAuth?.actionScoQuery ||
+        "Tìm kiếm (hóa đơn máy tính tiền mua vào)"
+      : requestContext?.actionQuery ||
+        cachedAuth?.actionQuery ||
+        "Tìm kiếm (hóa đơn mua vào)");
 
+  // Match the portal frontend byte-for-byte: encoded action, no-cache
+  // directives and a per-request id. The gateway 403s requests that miss these.
   baseHeaders.action = encodeURIComponent(actionValue);
-  baseHeaders["end-point"] = requestContext?.endPoint || "/tra-cuu/tra-cuu-hoa-don";
+  baseHeaders["cache-control"] = "no-cache";
+  baseHeaders.pragma = "no-cache";
+  baseHeaders["request-id"] = crypto.randomUUID();
+  baseHeaders["end-point"] =
+    requestContext?.endPoint || cachedAuth?.endPoint || "/tra-cuu/tra-cuu-hoa-don";
 
   return baseHeaders;
 }
@@ -387,13 +480,19 @@ async function resolveAuthState() {
 
 function buildAuthProbeResult(response, portalFlow, source) {
   if (isAuthError(response?.status)) {
+    // The cached bearer (if any) is rejected by the server — drop it so the
+    // next attempt forces a fresh login instead of replaying a stale token.
+    clearPortalAuth();
     return {
       isAuthenticated: false,
       phase: "login-required",
       portalFlow,
       status: response.status,
       portalFlowTrusted: true,
-      reason: "Phiên đăng nhập không hợp lệ hoặc đã hết hạn"
+      reason:
+        response?.status === 403
+          ? "Máy chủ từ chối yêu cầu (HTTP 403). Hãy đăng nhập lại trên cổng rồi thử lại."
+          : "Phiên đăng nhập không hợp lệ hoặc đã hết hạn"
     };
   }
 
@@ -521,8 +620,8 @@ async function ensurePortalBridgeInjected(tabId) {
           func: () => {
             try {
               return (
-                Boolean(window.__EXT_PAGE_FETCH_INJECTED) &&
-                Array.isArray(window.__HOADON_LOGIN_MODAL_SELECTORS)
+                Boolean(window.__HOADON_CONTENT_INJECTED) &&
+                Boolean(window.__EXT_PAGE_FETCH_INJECTED)
               );
             } catch (e) { console.error(e); return false; }
           }
@@ -725,7 +824,14 @@ async function fetchInvoiceSource(path, dateFrom, dateTo, status, size, source) 
     });
 
     if (isAuthError(response?.status)) {
-      throw new Error("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
+      clearPortalAuth();
+      console.warn("fetchInvoiceSource: auth failure", {
+        source,
+        status: response?.status,
+        bodySnippet: String(response?.body || "").slice(0, 200),
+        url
+      });
+      throw new Error(formatPortalFetchFailureMessage(source, response));
     }
 
     if (!response?.ok) {
@@ -781,7 +887,14 @@ async function fetchInvoiceDetail(payload) {
   });
 
   if (isAuthError(response?.status)) {
-    throw new Error("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
+    clearPortalAuth();
+    console.warn("fetchInvoiceDetail: auth failure", {
+      source,
+      status: response?.status,
+      bodySnippet: String(response?.body || "").slice(0, 200),
+      url
+    });
+    throw new Error(formatPortalFetchFailureMessage(source, response, "Tải chi tiết hóa đơn thất bại"));
   }
 
   if (!response?.ok) {
@@ -1266,6 +1379,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         .catch((err) => sendResponse({ ok: false, error: err.message }));
       return true;
     }
+
+    case "PORTAL_AUTH":
+      writePortalAuth(message.payload || {})
+        .then((entry) => sendResponse({ ok: true, data: entry }))
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
+
+    case "GET_PORTAL_AUTH":
+      readPortalAuth()
+        .then((entry) => sendResponse({ ok: true, data: entry }))
+        .catch((err) => sendResponse({ ok: false, error: err.message }));
+      return true;
 
     case "GET_PORTAL_FLOW":
       readPortalFlow()

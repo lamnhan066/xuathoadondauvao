@@ -18,9 +18,9 @@ if (!window.__EXT_PAGE_FETCH_INJECTED) {
           method,
           credentials: "include",
           mode: "cors",
-          cache: "default",
+          cache: "no-store",
           redirect: "follow",
-          referrer: "https://hoadondientu.gdt.gov.vn/",
+          referrer: "https://hoadondientu.gdt.gov.vn/tra-cuu/tra-cuu-hoa-don",
           referrerPolicy: "strict-origin-when-cross-origin",
           headers: {
             Accept: "application/json, text/plain, */*",

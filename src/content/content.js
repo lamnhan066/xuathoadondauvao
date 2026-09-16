@@ -5,31 +5,101 @@ if (window.__HOADON_CONTENT_INJECTED) {
 
   let publishTimer = null;
   let lastSignature = "";
+  let cachedAuthRestored = false;
+
+  // Matches a raw JWT (header.payload.signature). The portal uses HS512
+  // tokens (header eyJhbGciOiJIUzUxMiJ9) but accept any JWT shape.
+  const RAW_JWT_RE = /[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+  const JWT_COOKIE_NAMES = ["jwt", "token", "accesstoken", "access_token", "authorization"];
+
+  function extractJwtFromText(value) {
+    if (typeof value !== "string" || !value) return "";
+    // Fast path: whole value is a JWT (optionally prefixed with Bearer).
+    const bearerMatch = value.match(/Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i);
+    if (bearerMatch) return bearerMatch[1];
+    const trimmed = value.trim();
+    if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(trimmed)) return trimmed;
+    // Slow path: JWT embedded inside a JSON blob (e.g. persisted redux state).
+    if (trimmed.length > 20 && (trimmed[0] === "{" || trimmed[0] === "[")) {
+      RAW_JWT_RE.lastIndex = 0;
+      const embedded = RAW_JWT_RE.exec(trimmed);
+      if (embedded && looksLikeJwt(embedded[0])) return embedded[0];
+    }
+    return "";
+  }
+
+  function looksLikeJwt(token) {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 3) return false;
+    try {
+      const payload = JSON.parse(base64UrlDecode(parts[1]));
+      // Accept tokens with or without exp; reject obvious non-JWT dot-strings.
+      return payload !== null && typeof payload === "object";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function base64UrlDecode(segment) {
+    const base64 = String(segment || "").replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    // decodeURIComponent(escape()) handles UTF-8 payloads without extra deps.
+    return decodeURIComponent(
+      Array.prototype.map
+        .call(atob(padded), (c) => `%${`00${c.charCodeAt(0).toString(16)}`.slice(-2)}`)
+        .join("")
+    );
+  }
+
+  function getJwtExpiryMs(token) {
+    try {
+      const payload = JSON.parse(base64UrlDecode(String(token).split(".")[1]));
+      const exp = Number(payload?.exp);
+      return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function isJwtUsable(token) {
+    if (!token) return false;
+    const expMs = getJwtExpiryMs(token);
+    // Tokens without exp are treated as usable; expired ones are not.
+    return expMs === 0 || expMs > Date.now() + 30 * 1000;
+  }
 
   // Use a single fetch probe to determine authentication state.
   async function buildPortalFlow() {
-    const storageSnapshot = collectStorageSnapshot();
-    const authorization =
-      findBearerValue(storageSnapshot) ||
-      buildBearerFromValue(storageSnapshot.jwt) ||
-      buildBearerFromValue(storageSnapshot.token) ||
-      buildBearerFromValue(storageSnapshot.accessToken) ||
-      buildBearerFromValue(findJwtCookieValue());
+    const liveAuth = readLiveAuthorization();
+    if (liveAuth) {
+      cacheLiveAuth(liveAuth);
+    } else {
+      // No live credential (typical right after a page reload, before the
+      // Next.js app rehydrates its redux store). Try restoring the last
+      // known-good session so the portal — and this extension — survive reloads.
+      await restoreCachedAuthIfNeeded();
+    }
+
+    const authorization = liveAuth || "";
+    const snapshotAuth = authorization || (await getCachedAuthorization()) || "";
 
     const payload = {
-      phase: authorization ? "authenticated-shell" : "unknown",
+      phase: snapshotAuth ? "authenticated-shell" : "unknown",
       hasLoginModal: false,
       hasInvoiceSearch: false,
       hasLoggedInActionButton: false,
-      isLoggedInUi: Boolean(authorization),
-      title: document.title || "",
+      isLoggedInUi: Boolean(snapshotAuth),
+      title: (typeof document !== "undefined" && document.title) || "",
       url: window.location.href,
       evidence: [],
       updatedAt: new Date().toISOString()
     };
 
-    if (authorization) {
-      payload.evidence.push({ type: "auth", source: "storage-or-cookie" });
+    if (snapshotAuth) {
+      payload.evidence.push({
+        type: "auth",
+        source: authorization ? "storage-or-cookie" : "extension-cache"
+      });
     } else {
       payload.evidence.push({ type: "auth", source: "missing-token" });
     }
@@ -60,14 +130,24 @@ if (window.__HOADON_CONTENT_INJECTED) {
     }
   }
 
-  function readPortalRequestContext() {
+  function readLiveAuthorization() {
     const storageSnapshot = collectStorageSnapshot();
-    const authorization =
+    return (
       findBearerValue(storageSnapshot) ||
       buildBearerFromValue(storageSnapshot.jwt) ||
+      buildBearerFromValue(storageSnapshot.JWT) ||
       buildBearerFromValue(storageSnapshot.token) ||
       buildBearerFromValue(storageSnapshot.accessToken) ||
-      buildBearerFromValue(findJwtCookieValue());
+      buildBearerFromValue(storageSnapshot.access_token) ||
+      buildBearerFromValue(findJwtCookieValue()) ||
+      ""
+    );
+  }
+
+  function readPortalRequestContext() {
+    const authorization = readLiveAuthorization();
+    if (authorization) cacheLiveAuth(authorization);
+    const storageSnapshot = collectStorageSnapshot();
 
     return {
       authorization,
@@ -110,12 +190,8 @@ if (window.__HOADON_CONTENT_INJECTED) {
 
   function findBearerValue(snapshot) {
     for (const value of Object.values(snapshot || {})) {
-      if (typeof value !== "string") continue;
-
-      const bearerMatch = value.match(/Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i);
-      if (bearerMatch) {
-        return `Bearer ${bearerMatch[1]}`;
-      }
+      const jwt = extractJwtFromText(value);
+      if (jwt) return `Bearer ${jwt}`;
     }
 
     return "";
@@ -133,16 +209,76 @@ if (window.__HOADON_CONTENT_INJECTED) {
   }
 
   function findJwtCookieValue() {
-    const cookies = String(document.cookie || "").split(";");
+    const cookies = String((typeof document !== "undefined" && document.cookie) || "").split(";");
     for (const cookie of cookies) {
       const [rawKey, ...rest] = cookie.split("=");
       const key = rawKey.trim();
-      if (key.toLowerCase() === "jwt") {
-        return rest.join("=").trim();
+      if (JWT_COOKIE_NAMES.includes(key.toLowerCase())) {
+        const jwt = extractJwtFromText(rest.join("=").trim());
+        if (jwt) return jwt;
       }
     }
 
     return "";
+  }
+
+  function cacheLiveAuth(authorization) {
+    try {
+      const raw = String(authorization || "").replace(/^Bearer\s+/i, "").trim();
+      if (!raw || !isJwtUsable(raw)) return;
+      if (chrome?.runtime?.sendMessage) {
+        chrome.runtime.sendMessage(
+          {
+            type: "PORTAL_AUTH",
+            payload: {
+              authorization: `Bearer ${raw}`,
+              actionQuery: "Tìm kiếm (hóa đơn mua vào)",
+              actionScoQuery: "Tìm kiếm (hóa đơn máy tính tiền mua vào)",
+              endPoint: "/tra-cuu/tra-cuu-hoa-don"
+            }
+          },
+          () => {
+            if (chrome.runtime.lastError) return;
+          }
+        );
+      }
+    } catch (e) {
+      console.warn("cacheLiveAuth error:", e);
+    }
+  }
+
+  async function getCachedAuthorization() {
+    try {
+      const response = await new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage({ type: "GET_PORTAL_AUTH" }, resolve);
+        } catch (e) {
+          resolve(null);
+        }
+      });
+      const authorization = response?.data?.authorization || "";
+      const raw = authorization.replace(/^Bearer\s+/i, "").trim();
+      return raw && isJwtUsable(raw) ? `Bearer ${raw}` : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  async function restoreCachedAuthIfNeeded() {
+    if (cachedAuthRestored) return;
+    try {
+      if (readLiveAuthorization()) return;
+      const authorization = await getCachedAuthorization();
+      if (!authorization) return;
+      const raw = authorization.replace(/^Bearer\s+/i, "").trim();
+      // The portal's own bundle reads its session from the `jwt` cookie on
+      // startup (universalCookies.get("jwt")), so writing it back before the
+      // app finishes booting keeps the user logged in across page reloads.
+      document.cookie = `jwt=${raw}; path=/; SameSite=Lax`;
+      cachedAuthRestored = true;
+    } catch (e) {
+      console.warn("restoreCachedAuthIfNeeded error:", e);
+    }
   }
 
   function schedulePublishPortalFlow() {
@@ -172,21 +308,47 @@ if (window.__HOADON_CONTENT_INJECTED) {
       .trim();
   }
 
-  const observer = new MutationObserver(() => {
-    schedulePublishPortalFlow();
-  });
+  function startObserving() {
+    try {
+      const root = (typeof document !== "undefined" && document.documentElement) || null;
+      if (!root || typeof MutationObserver === "undefined") return;
+      const observer = new MutationObserver(() => {
+        schedulePublishPortalFlow();
+      });
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true
+      });
+    } catch (e) {
+      console.warn("startObserving error:", e);
+    }
+  }
 
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    characterData: true
-  });
+  if (typeof document !== "undefined" && document.documentElement) {
+    startObserving();
+  } else if (typeof document !== "undefined") {
+    document.addEventListener("DOMContentLoaded", startObserving, { once: true });
+  }
 
   try {
     publishPortalFlow();
   } catch (e) {
     console.warn("publishPortalFlow initial invocation failed:", e);
+  }
+
+  // The portal rehydrates its session asynchronously after a reload; re-check
+  // a few times so a transient "missing-token" is corrected without user action.
+  try {
+    [1200, 3000, 6000].forEach((ms) => {
+      setTimeout(() => {
+        lastSignature = "";
+        publishPortalFlow();
+      }, ms);
+    });
+  } catch (e) {
+    console.warn("delayed republish setup failed:", e);
   }
 
   // Listen for page fetch requests from the extension and perform them in page context
