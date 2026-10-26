@@ -80,6 +80,26 @@ const PRODUCT_UNIT_HEADERS = buildNormalizedHeaderSet([
 
 const PRODUCT_TEMPLATE_SCAN_ROWS = 80;
 const APP_STATE_STORAGE_KEY = "appState";
+const CAPTCHA_MAX_ATTEMPTS = 3;
+
+let lastRateLimitedAt = 0;
+const RATE_LIMIT_COOLDOWN_MS = 60000;
+let cachedAuthCheck = { result: null, at: 0 };
+const AUTH_PROBE_CACHE_MS = 90000;
+
+const captchaUi = {
+  ckey: "",
+  svg: "",
+  resolve: null,
+  pendingAction: "idle",
+  ocrRunId: 0,
+  attempt: 1,
+  maxAttempts: CAPTCHA_MAX_ATTEMPTS,
+  errorText: ""
+};
+
+const OCR_SAMPLES_KEY = "ocrSamples";
+const OCR_SAMPLES_MAX = 50;
 
 const el = {
   authStatus: document.getElementById("authStatus"),
@@ -101,6 +121,13 @@ const el = {
   exportReviewStatus: document.getElementById("exportReviewStatus"),
   exportReviewCancelBtn: document.getElementById("exportReviewCancelBtn"),
   exportReviewConfirmBtn: document.getElementById("exportReviewConfirmBtn"),
+  captchaDialog: document.getElementById("captchaDialog"),
+  captchaImage: document.getElementById("captchaImage"),
+  captchaInput: document.getElementById("captchaInput"),
+  captchaStatus: document.getElementById("captchaStatus"),
+  captchaRefreshBtn: document.getElementById("captchaRefreshBtn"),
+  captchaConfirmBtn: document.getElementById("captchaConfirmBtn"),
+  captchaCancelBtn: document.getElementById("captchaCancelBtn"),
   dateFrom: document.getElementById("dateFrom"),
   dateTo: document.getElementById("dateTo"),
   queryStatus: document.getElementById("queryStatus"),
@@ -127,6 +154,7 @@ const el = {
 };
 
 import { initDatePicker } from './datepicker.js';
+import { learnCaptchaSample, suggestCaptchaText } from './ocr-captcha.js';
 
 init();
 
@@ -176,6 +204,18 @@ function bindEvents() {
   el.exportReviewSelectAll.addEventListener("change", onExportReviewSelectAllChange);
   el.exportReviewCancelBtn.addEventListener("click", () => closeExportReviewDialog(false));
   el.exportReviewConfirmBtn.addEventListener("click", () => closeExportReviewDialog(true));
+  el.captchaDialog.addEventListener("close", onCaptchaDialogClose);
+  el.captchaDialog.addEventListener("cancel", onCaptchaDialogCancel);
+  el.captchaDialog.addEventListener("click", onCaptchaDialogClick);
+  el.captchaConfirmBtn.addEventListener("click", onCaptchaConfirm);
+  el.captchaCancelBtn.addEventListener("click", () => closeCaptchaDialog(false));
+  el.captchaRefreshBtn.addEventListener("click", onCaptchaRefresh);
+  el.captchaInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      onCaptchaConfirm();
+    }
+  });
 
   el.btnToday?.addEventListener("click", () => setQuickDate("today"));
   el.btnLast7?.addEventListener("click", () => setQuickDate("last7"));
@@ -435,8 +475,53 @@ async function openExtensionWindow() {
   }
 }
 
+function markRateLimitedIfPresent(value) {
+  if (value === true) {
+    lastRateLimitedAt = Date.now();
+    return;
+  }
+  const texts = [];
+  if (Array.isArray(value)) {
+    texts.push(...value.map(String));
+  } else if (value && typeof value === "object") {
+    if (value.rateLimited === true || value?.data?.rateLimited === true) {
+      lastRateLimitedAt = Date.now();
+      return;
+    }
+    const errors = Array.isArray(value?.data?.errors) ? value.data.errors : [];
+    texts.push(...errors.map(String));
+    if (typeof value?.error === "string") texts.push(value.error);
+  } else if (value != null) {
+    texts.push(String(value));
+  }
+  if (texts.some((text) => /RATE_LIMITED/.test(text) || /429/.test(text))) {
+    lastRateLimitedAt = Date.now();
+  }
+}
+
+async function getAuthForFetch() {
+  const cached = cachedAuthCheck;
+  if (cached?.result?.isAuthenticated && Date.now() - cached.at < AUTH_PROBE_CACHE_MS) {
+    return cached.result;
+  }
+  const fresh = await checkAuth();
+  if (fresh?.isAuthenticated) {
+    cachedAuthCheck = { result: fresh, at: Date.now() };
+  }
+  return fresh;
+}
+
 async function fetchInvoices() {
-  const auth = await checkAuth();
+  const remainingMs = RATE_LIMIT_COOLDOWN_MS - (Date.now() - lastRateLimitedAt);
+  if (remainingMs > 0) {
+    const waitSecs = Math.ceil(remainingMs / 1000);
+    setStatus(el.fetchStatus, `Máy chủ đang giới hạn tần suất. Vui lòng chờ ${waitSecs} giây rồi bấm lại.`, true);
+    return;
+  }
+
+  if (el.fetchBtn) el.fetchBtn.disabled = true;
+  try {
+    const auth = await getAuthForFetch();
   if (!auth?.isAuthenticated) {
     setStatus(el.fetchStatus, "Cần đăng nhập hoặc mở đúng màn hình tra cứu hóa đơn trước khi tải dữ liệu.", true);
     return;
@@ -459,51 +544,528 @@ async function fetchInvoices() {
 
   setStatus(el.fetchStatus, "Đang tải dữ liệu từ Hóa đơn điện tử và Hóa đơn có mã khởi tạo từ máy tính tiền...");
 
+  // Step 1: query-first — fetch WITHOUT captcha so Hóa đơn điện tử renders immediately.
+  let queryResponse;
   try {
-    const response = await sendRuntimeMessage({
-      type: "FETCH_INVOICES",
-      payload
+    queryResponse = await sendRuntimeMessage({ type: "FETCH_INVOICES", payload });
+  } catch (error) {
+    markRateLimitedIfPresent(error);
+    setStatus(el.fetchStatus, `Tải dữ liệu thất bại: ${error.message}`, true);
+    clearCaptchaState();
+    return;
+  }
+
+  markRateLimitedIfPresent(queryResponse);
+  if (!queryResponse?.ok) {
+    const message = String(queryResponse?.error || "Lỗi tải dữ liệu không xác định");
+    markRateLimitedIfPresent(message);
+    if (/hết hạn|đăng nhập|AUTH_EXPIRED/i.test(message)) {
+      clearCaptchaState();
+      setStatus(el.fetchStatus, "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại trên cổng rồi thử lại.", true);
+      await checkAuth();
+      return;
+    }
+    setStatus(el.fetchStatus, `Tải dữ liệu thất bại: ${message}`, true);
+    clearCaptchaState();
+    return;
+  }
+
+  // Render query results now; hide the CAPTCHA_REQUIRED pseudo-failure while
+  // query data exists — the sco leg below owns the captcha dialog.
+  renderFetchResponse(withoutCaptchaRequiredErrors(queryResponse), payload);
+  // Residual step-1 errors (if any) must survive the merge status line below,
+  // which would otherwise overwrite them with a clean success message.
+  // CAPTCHA_REQUIRED is excluded: it is an expected transient owned by the sco
+  // leg, and would otherwise stain even fully successful merges.
+  const step1Errors = Array.isArray(queryResponse?.data?.errors)
+    ? queryResponse.data.errors.filter((item) => Boolean(item) && !String(item).includes("CAPTCHA_REQUIRED"))
+    : [];
+
+  if (!hasCaptchaRequiredError(queryResponse)) {
+    clearCaptchaState();
+    return;
+  }
+
+  // Step 2: sco leg only — captcha fetch with bridge warm-up retry, then dialog.
+  let svg = "";
+  try {
+    const captchaData = await fetchScoCaptchaWithBridgeRetry(3);
+    captchaUi.ckey = captchaData.key;
+    svg = captchaData.svg;
+  } catch (error) {
+    markRateLimitedIfPresent(error);
+    const reason = String(error?.message || error || "không rõ nguyên nhân").slice(0, 160);
+    setStatus(el.fetchStatus, `Không lấy được mã xác nhận (${reason}). Hóa đơn điện tử vẫn hiển thị; bấm Tải hóa đơn để thử lại.`, false);
+    clearCaptchaState();
+    return;
+  }
+
+  let attempt = 1;
+  let errorText = "";
+  let retryBudget = 0;
+  const MAX_CAPTCHA_RETRY = 2;
+
+  while (attempt <= CAPTCHA_MAX_ATTEMPTS) {
+    const ocrPromise = suggestCaptchaText(svg);
+    const solved = await showCaptchaDialog({
+      svg,
+      attempt,
+      maxAttempts: CAPTCHA_MAX_ATTEMPTS,
+      ocrPromise,
+      errorText
     });
 
-    if (!response.ok) {
-      throw new Error(response.error || "Lỗi tải dữ liệu không xác định");
+    if (!solved) {
+      setStatus(el.fetchStatus, "Đã hủy nhập mã xác nhận. Chỉ hiển thị Hóa đơn điện tử; thiếu Hóa đơn máy tính tiền.");
+      clearCaptchaState();
+      return;
     }
 
-    state.invoices = response.data.invoices || [];
-    state.dataOrigin = response.data.servedFromLocal ? "local" : "network";
-    state.syncState = {
-      ...state.syncState,
-      lastSyncAt: response.data.lastSyncAt || new Date().toISOString(),
-      lastDateFrom: response.data.requestedDateFrom || payload.dateFrom,
-      lastDateTo: response.data.requestedDateTo || payload.dateTo,
-      invoiceCount: response.data.stats?.total || state.invoices.length,
-      dataOrigin: state.dataOrigin
-    };
-    state.selectedIds.clear();
-
-    renderRows();
-    renderInvoiceSourceBadge();
-
-    const { queryCount, scoCount, total } = response.data.stats;
-    const errorMessages = Array.isArray(response.data.errors) ? response.data.errors.filter(Boolean) : [];
-    const fallbackNote = response.data.servedFromLocal
-      ? " Đang hiển thị dữ liệu cục bộ do lỗi kết nối hoặc không có phản hồi từ cổng."
-      : "";
-
-    if (errorMessages.length) {
-      setStatus(
-        el.fetchStatus,
-        `Tải dữ liệu thất bại.${fallbackNote} Lỗi: ${errorMessages.join("; ")}`,
-        true
-      );
-    } else {
-      setStatus(
-        el.fetchStatus,
-        `Tải xong: Hóa đơn điện tử=${queryCount}, Hóa đơn có mã khởi tạo từ máy tính tiền=${scoCount}, tổng sau gộp=${total}.${fallbackNote}`
-      );
+    let response;
+    try {
+      response = await sendRuntimeMessage({
+        type: "FETCH_INVOICES",
+        payload: { ...payload, scoOnly: true, captcha: { ckey: captchaUi.ckey, cvalue: solved.cvalue } }
+      });
+    } catch (error) {
+      markRateLimitedIfPresent(error);
+      setStatus(el.fetchStatus, `Tải dữ liệu thất bại: ${error.message}`, true);
+      clearCaptchaState();
+      return;
     }
+
+    markRateLimitedIfPresent(response);
+
+    // Cặp ckey/cvalue image-bound: không gửi lại cvalue cũ với key mới.
+    // CAPTCHA_RETRY → ảnh mới cho user giải, không tính vào attempt.
+    const retryErrors = Array.isArray(response.data?.errors) ? response.data.errors : [];
+    const captchaRetry = retryErrors.some((item) => String(item).includes("CAPTCHA_RETRY"));
+    if (captchaRetry && retryBudget < MAX_CAPTCHA_RETRY) {
+      retryBudget += 1;
+      try {
+        const fresh = await sendRuntimeMessage({ type: "GET_SCO_CAPTCHA" });
+        if (fresh?.ok && fresh.data?.key && fresh.data?.svg) {
+          captchaUi.ckey = fresh.data.key;
+          svg = fresh.data.svg;
+        }
+      } catch (refreshError) {
+        console.warn("Không làm mới được mã xác nhận:", refreshError);
+      }
+      errorText = "Máy chủ vừa bận, mời nhập mã mới (không tính vào số lần thử).";
+      continue;
+    }
+
+    if (response?.data?.rateLimited === true) {
+      mergeScoInvoices(response, "Máy chủ đang giới hạn tần suất. Đang giữ danh sách đã tải; vui lòng chờ 60 giây rồi bấm lại.", step1Errors);
+      clearCaptchaState();
+      return;
+    }
+
+    if (!response?.ok) {
+      const message = String(response?.error || "Lỗi tải dữ liệu không xác định");
+      if (/hết hạn|đăng nhập|AUTH_EXPIRED/i.test(message)) {
+        clearCaptchaState();
+        setStatus(el.fetchStatus, "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại trên cổng rồi thử lại.", true);
+        await checkAuth();
+        return;
+      }
+      setStatus(el.fetchStatus, `Tải dữ liệu thất bại: ${message}`, true);
+      clearCaptchaState();
+      return;
+    }
+
+    const scoErrors = Array.isArray(response.data?.errors)
+      ? response.data.errors.filter((item) => String(item).includes("sco-query"))
+      : [];
+    const captchaInvalid = scoErrors.some((item) => String(item).includes("CAPTCHA_INVALID"));
+
+    if (!captchaInvalid) {
+      mergeScoInvoices(response, undefined, step1Errors);
+      confirmLastOcrSample().catch(() => {});
+      clearCaptchaState();
+      return;
+    }
+
+    if (attempt >= CAPTCHA_MAX_ATTEMPTS) {
+      mergeScoInvoices(response, "Nhập sai mã xác nhận quá 3 lần (CAPTCHA_EXHAUSTED). Giữ kết quả Hóa đơn điện tử; thiếu Hóa đơn máy tính tiền.", step1Errors);
+      clearCaptchaState();
+      return;
+    }
+
+    errorText = "Mã captcha không đúng. Vui lòng nhập lại.";
+    attempt += 1;
+
+    try {
+      const fresh = await sendRuntimeMessage({ type: "GET_SCO_CAPTCHA" });
+      if (fresh?.ok && fresh.data?.key && fresh.data?.svg) {
+        captchaUi.ckey = fresh.data.key;
+        svg = fresh.data.svg;
+      }
+    } catch (refreshError) {
+      console.warn("Không làm mới được mã xác nhận:", refreshError);
+    }
+  }
+  } finally {
+    if (el.fetchBtn) el.fetchBtn.disabled = false;
+  }
+}
+
+function hasCaptchaRequiredError(response) {
+  const errors = Array.isArray(response?.data?.errors) ? response.data.errors : [];
+  return errors.some((item) => String(item).includes("CAPTCHA_REQUIRED"));
+}
+
+function withoutCaptchaRequiredErrors(response) {
+  const errors = Array.isArray(response?.data?.errors) ? response.data.errors : [];
+  return {
+    ...response,
+    data: {
+      ...response?.data,
+      errors: errors.filter((item) => !String(item).includes("CAPTCHA_REQUIRED"))
+    }
+  };
+}
+
+function isBridgeMissError(error) {
+  const message = String(error?.message || error || "");
+  return /no[_\s-]?response|missing[_\s-]?receiver|receiving end|không nhận được phản hồi/i.test(message);
+}
+
+function isRetryableCaptchaError(error) {
+  if (error?.code === "CAPTCHA_REJECTED" || error?.code === "RATE_LIMITED") return false;
+  const message = String(error?.message || error || "");
+  if (/RATE_LIMITED/i.test(message)) return false;
+  if (/429/.test(message)) return false;
+  if (/CAPTCHA_REJECTED/i.test(message)) return false;
+  if (/HTTP\s+4\d\d/.test(message)) return false;
+  if (isBridgeMissError(error)) return true;
+  return /timeout|timed out|failed to fetch|fetch failed|load failed|network|offline/i.test(message);
+}
+
+async function fetchScoCaptchaWithBridgeRetry(maxAttempts = 3) {
+  const total = Math.max(1, Math.trunc(Number(maxAttempts)) || 3);
+  let lastError = null;
+  for (let fetchAttempt = 1; fetchAttempt <= total; fetchAttempt += 1) {
+    try {
+      const captchaResponse = await sendRuntimeMessage({ type: "GET_SCO_CAPTCHA" });
+      if (!captchaResponse?.ok) {
+        throw Object.assign(
+          new Error(captchaResponse?.error || "Lấy mã xác nhận thất bại"),
+          captchaResponse?.code ? { code: captchaResponse.code } : {}
+        );
+      }
+      if (!captchaResponse.data?.key || !captchaResponse.data?.svg) {
+        throw new Error("Phản hồi captcha không hợp lệ");
+      }
+      return captchaResponse.data;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      console.warn(`fetchScoCaptchaWithBridgeRetry: attempt ${fetchAttempt}/${total} failed: ${lastError.message}`);
+      if (fetchAttempt < total && isRetryableCaptchaError(lastError)) {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        continue;
+      }
+      throw lastError;
+    }
+  }
+  throw lastError || new Error("Lấy mã xác nhận thất bại");
+}
+
+function mergeScoInvoices(response, extraNote, priorErrors = []) {
+  const incoming = Array.isArray(response?.data?.invoices) ? response.data.invoices : [];
+  // Counts must come from the merged list: the sco-only response carries
+  // queryCount 0, so its stats would misreport the Hóa đơn điện tử total.
+  const queryCount = state.invoices.length;
+  const seen = new Set(state.invoices.map((item) => getInvoiceId(item)));
+  let scoAdded = 0;
+  for (const item of incoming) {
+    const id = getInvoiceId(item);
+    if (!seen.has(id)) {
+      seen.add(id);
+      state.invoices.push(item);
+      scoAdded += 1;
+    }
+  }
+  state.syncState = {
+    ...state.syncState,
+    lastSyncAt: response?.data?.lastSyncAt || state.syncState.lastSyncAt,
+    invoiceCount: state.invoices.length,
+    dataOrigin: state.dataOrigin
+  };
+  state.selectedIds.clear();
+  renderRows();
+  renderInvoiceSourceBadge();
+
+  const residual = [...priorErrors].filter(Boolean);
+  const residualSuffix = residual.length ? ` Lưu ý: ${residual.join("; ")}` : "";
+  if (extraNote) {
+    setStatus(el.fetchStatus, `${extraNote} (Hóa đơn điện tử=${queryCount}, máy tính tiền mới=${scoAdded}, tổng=${state.invoices.length}.)${residualSuffix}`, true);
+    return;
+  }
+  setStatus(
+    el.fetchStatus,
+    `Tải xong: Hóa đơn điện tử=${queryCount}, Hóa đơn có mã khởi tạo từ máy tính tiền=${scoAdded}, tổng sau gộp=${state.invoices.length}.${residualSuffix}`,
+    residual.length > 0
+  );
+}
+
+function renderFetchResponse(response, payload, extraNote) {
+  state.invoices = response.data.invoices || [];
+  state.dataOrigin = response.data.servedFromLocal ? "local" : "network";
+  state.syncState = {
+    ...state.syncState,
+    lastSyncAt: response.data.lastSyncAt || new Date().toISOString(),
+    lastDateFrom: response.data.requestedDateFrom || payload.dateFrom,
+    lastDateTo: response.data.requestedDateTo || payload.dateTo,
+    invoiceCount: response.data.stats?.total || state.invoices.length,
+    dataOrigin: state.dataOrigin
+  };
+  state.selectedIds.clear();
+
+  renderRows();
+  renderInvoiceSourceBadge();
+
+  const { queryCount, scoCount, total } = response.data.stats;
+  const errorMessages = Array.isArray(response.data.errors) ? response.data.errors.filter(Boolean) : [];
+  if (extraNote) {
+    errorMessages.unshift(extraNote);
+  }
+  const fallbackNote = response.data.servedFromLocal
+    ? " Đang hiển thị dữ liệu cục bộ do lỗi kết nối hoặc không có phản hồi từ cổng."
+    : "";
+
+  if (errorMessages.length) {
+    setStatus(
+      el.fetchStatus,
+      `Tải dữ liệu thất bại.${fallbackNote} Lỗi: ${errorMessages.join("; ")}`,
+      true
+    );
+  } else {
+    setStatus(
+      el.fetchStatus,
+      `Tải xong: Hóa đơn điện tử=${queryCount}, Hóa đơn có mã khởi tạo từ máy tính tiền=${scoCount}, tổng sau gộp=${total}.${fallbackNote}`
+    );
+  }
+}
+
+function showCaptchaDialog({ svg, attempt, maxAttempts, ocrPromise, errorText }) {
+  if (!el.captchaDialog) {
+    return Promise.resolve(null);
+  }
+
+  captchaUi.attempt = attempt;
+  captchaUi.maxAttempts = maxAttempts;
+  captchaUi.errorText = errorText || "";
+  captchaUi.svg = svg || "";
+  captchaUi.pendingAction = "idle";
+  captchaUi.resolve = null;
+  captchaUi.ocrRunId += 1;
+  const runId = captchaUi.ocrRunId;
+
+  el.captchaImage.innerHTML = svg || "";
+  el.captchaInput.value = "";
+  setStatus(el.captchaStatus, buildCaptchaStatusLine());
+
+  prefillOcrSuggestion(ocrPromise, runId);
+
+  return new Promise((resolve) => {
+    captchaUi.resolve = resolve;
+    try {
+      el.captchaDialog.showModal();
+    } catch (e) {
+      el.captchaDialog.style.display = "block";
+    }
+    el.captchaInput.focus();
+  });
+}
+
+function buildCaptchaStatusLine() {
+  const attemptNote = `Lần ${captchaUi.attempt}/${captchaUi.maxAttempts}`;
+  if (captchaUi.errorText) {
+    return `${captchaUi.errorText} (${attemptNote.toLowerCase()})`;
+  }
+  return `${attemptNote} — nhập mã trong ảnh rồi bấm Xác nhận.`;
+}
+
+function prefillOcrSuggestion(ocrPromise, runId) {
+  if (!ocrPromise || typeof ocrPromise.then !== "function") {
+    return;
+  }
+  setStatus(el.captchaStatus, "Đang đọc gợi ý OCR...");
+  ocrPromise.then((suggestion) => {
+    if (runId !== captchaUi.ocrRunId || !el.captchaDialog?.open) {
+      return;
+    }
+    const text = String(suggestion || "").trim().toUpperCase();
+    if (!text) {
+      setStatus(el.captchaStatus, buildCaptchaStatusLine());
+      return;
+    }
+    if (!el.captchaInput.value) {
+      el.captchaInput.value = text;
+    }
+    setStatus(el.captchaStatus, `Gợi ý OCR: ${text} — kiểm tra rồi Xác nhận`);
+  }).catch(() => {
+    if (runId !== captchaUi.ocrRunId || !el.captchaDialog?.open) {
+      return;
+    }
+    setStatus(el.captchaStatus, buildCaptchaStatusLine());
+  });
+}
+
+function onCaptchaConfirm() {
+  const value = String(el.captchaInput?.value || "").trim().toUpperCase();
+  if (!value) {
+    setStatus(el.captchaStatus, "Vui lòng nhập mã trong ảnh.", true);
+    el.captchaInput.focus();
+    return;
+  }
+  closeCaptchaDialog(true);
+}
+
+function closeCaptchaDialog(accepted) {
+  if (!el.captchaDialog) {
+    return;
+  }
+  captchaUi.pendingAction = accepted ? "accept" : "cancel";
+  if (el.captchaDialog.open) {
+    el.captchaDialog.close();
+  } else {
+    onCaptchaDialogClose();
+  }
+}
+
+function onCaptchaDialogClose() {
+  const resolver = captchaUi.resolve;
+  captchaUi.resolve = null;
+  captchaUi.ocrRunId += 1;
+  if (el.captchaDialog && !el.captchaDialog.open) {
+    el.captchaDialog.style.display = "";
+  }
+  if (!resolver) {
+    captchaUi.pendingAction = "idle";
+    return;
+  }
+  const accepted = captchaUi.pendingAction === "accept";
+  captchaUi.pendingAction = "idle";
+  if (!accepted) {
+    resolver(null);
+    return;
+  }
+  const value = String(el.captchaInput?.value || "").trim().toUpperCase();
+  if (value) {
+    saveOcrSample(captchaUi.svg, value);
+  }
+  resolver(value ? { cvalue: value } : null);
+}
+
+function onCaptchaDialogCancel(event) {
+  event.preventDefault();
+  closeCaptchaDialog(false);
+}
+
+async function saveOcrSample(svg, cvalue) {
+  try {
+    if (!svg || !cvalue) {
+      return;
+    }
+    const { [OCR_SAMPLES_KEY]: samples } = await chrome.storage.local.get({ [OCR_SAMPLES_KEY]: [] });
+    const list = Array.isArray(samples) ? samples : [];
+    list.push({ svg, cvalue: String(cvalue).toUpperCase(), at: new Date().toISOString(), confirmed: false });
+    while (list.length > OCR_SAMPLES_MAX) {
+      list.shift();
+    }
+    await chrome.storage.local.set({ [OCR_SAMPLES_KEY]: list });
+  } catch (e) {
+    // Local-only best effort; a failed save must never break the export flow.
+  }
+}
+
+async function confirmLastOcrSample() {
+  try {
+    const { [OCR_SAMPLES_KEY]: samples } = await chrome.storage.local.get({ [OCR_SAMPLES_KEY]: [] });
+    if (!Array.isArray(samples)) {
+      return;
+    }
+    let flipped = null;
+    for (let i = samples.length - 1; i >= 0; i -= 1) {
+      if (samples[i] && samples[i].confirmed === false) {
+        samples[i].confirmed = true;
+        flipped = samples[i];
+        break;
+      }
+    }
+    await chrome.storage.local.set({ [OCR_SAMPLES_KEY]: samples });
+    if (flipped) {
+      try {
+        await learnCaptchaSample(flipped.svg, flipped.cvalue);
+      } catch (e) {
+        // Per-sample learning must never break confirmation.
+      }
+    }
+  } catch (e) {
+    // Local-only best effort; ignore.
+  }
+}
+
+function onCaptchaDialogClick(event) {
+  if (event.target === el.captchaDialog) {
+    closeCaptchaDialog(false);
+  }
+}
+
+async function onCaptchaRefresh() {
+  if (!el.captchaDialog?.open) {
+    return;
+  }
+  captchaUi.ocrRunId += 1;
+  const runId = captchaUi.ocrRunId;
+  el.captchaRefreshBtn.disabled = true;
+  setStatus(el.captchaStatus, "Đang lấy mã mới...");
+  try {
+    const response = await sendRuntimeMessage({ type: "GET_SCO_CAPTCHA" });
+    if (!response?.ok) {
+      throw new Error(response?.error || "Lấy mã xác nhận thất bại");
+    }
+    if (!response.data?.key || !response.data?.svg) {
+      throw new Error("Phản hồi captcha không hợp lệ");
+    }
+    if (runId !== captchaUi.ocrRunId || !el.captchaDialog?.open) {
+      return;
+    }
+    captchaUi.ckey = response.data.key;
+    el.captchaImage.innerHTML = response.data.svg;
+    el.captchaInput.value = "";
+    el.captchaInput.focus();
+    prefillOcrSuggestion(suggestCaptchaText(response.data.svg), runId);
   } catch (error) {
-    setStatus(el.fetchStatus, `Tải dữ liệu thất bại: ${error.message}`, true);
+    if (runId !== captchaUi.ocrRunId || !el.captchaDialog?.open) {
+      return;
+    }
+    setStatus(el.captchaStatus, `Không lấy được mã mới: ${error.message}`, true);
+  } finally {
+    el.captchaRefreshBtn.disabled = false;
+  }
+}
+
+function clearCaptchaState() {
+  captchaUi.ckey = "";
+  captchaUi.pendingAction = "idle";
+  captchaUi.resolve = null;
+  captchaUi.errorText = "";
+  captchaUi.ocrRunId += 1;
+  if (el.captchaInput) {
+    el.captchaInput.value = "";
+  }
+  if (el.captchaImage) {
+    el.captchaImage.innerHTML = "";
+  }
+  if (el.captchaDialog?.open) {
+    try {
+      el.captchaDialog.close();
+    } catch (e) {
+      console.error(e);
+    }
   }
 }
 
