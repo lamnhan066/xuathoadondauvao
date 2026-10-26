@@ -1,4 +1,7 @@
-if (!window.__EXT_PAGE_FETCH_INJECTED) {
+// DOM marker shared across isolated worlds; JS globals are per-world.
+if (document.documentElement.hasAttribute("data-ext-page-fetch")) {
+} else {
+  document.documentElement.setAttribute("data-ext-page-fetch", "1");
   window.__EXT_PAGE_FETCH_INJECTED = true;
 
   window.addEventListener(

@@ -1,11 +1,14 @@
-if (window.__HOADON_CONTENT_INJECTED) {
+// DOM marker shared across isolated worlds; JS globals are per-world.
+if (document.documentElement.hasAttribute("data-hoadon-content")) {
   // already injected by another mechanism (manifest or scripting.executeScript)
 } else {
+  document.documentElement.setAttribute("data-hoadon-content", "1");
   window.__HOADON_CONTENT_INJECTED = true;
 
   let publishTimer = null;
   let lastSignature = "";
   let cachedAuthRestored = false;
+  const seenPageFetchIds = [];
 
   // Matches a raw JWT (header.payload.signature). The portal uses HS512
   // tokens (header eyJhbGciOiJIUzUxMiJ9) but accept any JWT shape.
@@ -364,6 +367,14 @@ if (window.__HOADON_CONTENT_INJECTED) {
           }
 
           if (!message || message.type !== "PAGE_FETCH") return false;
+
+          // Double-delivery backstop: same id served twice in one world.
+          const incomingId = typeof message.id === "string" ? message.id : "";
+          if (incomingId) {
+            if (seenPageFetchIds.indexOf(incomingId) !== -1) return false;
+            seenPageFetchIds.push(incomingId);
+            if (seenPageFetchIds.length > 50) seenPageFetchIds.shift();
+          }
 
           const url = message.url;
           const method = message.method || "GET";
