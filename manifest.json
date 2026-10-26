@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Xuất Hóa Đơn Đầu Vào",
   "description": "Lấy hóa đơn mua vào từ hoadondientu.gdt.gov.vn và xuất theo mẫu nhập Tendoo.",
-  "version": "0.1.11",
+  "version": "0.2.0",
   "permissions": [
     "storage",
     "downloads",
@@ -29,6 +29,9 @@
     "16": "assets/icon16.png",
     "48": "assets/icon48.png",
     "128": "assets/icon128.png"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
   },
   "content_scripts": [
     {
