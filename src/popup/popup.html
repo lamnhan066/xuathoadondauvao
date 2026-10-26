@@ -205,6 +205,30 @@
     </div>
   </dialog>
 
+  <dialog id="captchaDialog" class="modal">
+    <div class="modal-content">
+      <header class="modal-header">
+        <div>
+          <h2>Nhập mã xác nhận</h2>
+          <p class="muted-note">Hóa đơn máy tính tiền cần mã xác nhận. Nhập mã trong ảnh rồi bấm Xác nhận.</p>
+        </div>
+      </header>
+
+      <div class="modal-body">
+        <div id="captchaImage" aria-live="polite"></div>
+        <input type="text" id="captchaInput" maxlength="8" autocomplete="off" autocapitalize="characters"
+          spellcheck="false" placeholder="Nhập mã trong ảnh" aria-label="Mã xác nhận" />
+        <p id="captchaStatus" class="status-note"></p>
+      </div>
+
+      <footer class="modal-footer">
+        <button id="captchaRefreshBtn" class="btn ghost">Làm mới</button>
+        <button id="captchaCancelBtn" class="btn ghost">Hủy</button>
+        <button id="captchaConfirmBtn" class="btn primary">Xác nhận</button>
+      </footer>
+    </div>
+  </dialog>
+
   <dialog id="supportDialog" class="modal">
     <div class="modal-content">
       <header class="modal-header">
@@ -253,6 +277,7 @@
     </div>
   </footer>
 
+  <script src="../vendor/tesseract/tesseract.min.js"></script>
   <script src="../vendor/xlsx.full.min.js"></script>
   <script type="module" src="./popup.js"></script>
 </body>

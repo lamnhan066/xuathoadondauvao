@@ -1627,3 +1627,42 @@ input[type="text"],
 select {
   width: 100%;
 }
+
+#captchaDialog {
+  max-width: 420px;
+  width: calc(100% - 32px);
+}
+
+#captchaDialog .modal-footer {
+  gap: 8px;
+}
+
+#captchaImage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-height: 60px;
+  padding: 8px;
+  margin-bottom: 12px;
+}
+
+#captchaImage svg {
+  max-width: 100%;
+  height: auto;
+}
+
+#captchaInput {
+  text-transform: uppercase;
+  letter-spacing: 0.35em;
+  text-align: center;
+  font-size: 20px;
+  font-weight: 700;
+  padding: 10px 12px;
+}
+
+#captchaStatus.error {
+  color: var(--danger);
+}
